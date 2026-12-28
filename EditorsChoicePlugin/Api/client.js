@@ -207,7 +207,8 @@ const container = `
   }
 
 
-  .editorsChoiceHeroMode .editorsChoiceItemBanner { background-position-y: 15% !important; }
+  /* The hero image sits in .editorsChoiceBackdrop, so animating the banner itself only burns CPU. */
+  .editorsChoiceHeroMode .editorsChoiceItemBanner { background-position-y: 15% !important; animation: none; }
   .editorsChoiceHeroMode .editorsChoiceScrollButtonsContainer { margin-right: max(env(safe-area-inset-left), 3.3%); }
   .editorsChoiceHeroMode .editorsChoiceScrollButtonsContainer .emby-scrollbuttons { padding-top: 120px; }
 
@@ -283,6 +284,8 @@ const EDITORS_CHOICE_ADDED_CLASS = "editorsChoiceAdded";
 const EDITORS_CHOICE_LOADING_CLASS = "editorsChoiceLoading";
 const initializingContainers = new WeakSet();
 const initializedContainers = new WeakSet();
+// Every distinct size is resized and cached separately on the server, so stick to a few common ones.
+const BACKDROP_WIDTHS = [1280, 1920, 2560, 3840];
 
 /* ===== Utils ===== */
 function shuffle(input) {
@@ -327,10 +330,22 @@ function buildRating(item) {
           </div>`;
 }
 
+// Same tag Jellyfin puts on its own posters. It makes the image cacheable and changes with the image.
+function buildImageUrl(item, type, tag, resizeParams) {
+    const params = [resizeParams, tag && `tag=${tag}`].filter(Boolean).join("&");
+    return `../Items/${item.id}/Images/${type}/0${params && `?${params}`}`;
+}
+
+// Images start out as data attributes. createImageLoader() swaps them in when they are needed.
 function buildLogoOrTitle(item, reduceImageSizes) {
     if (!item.hasLogo) return `<h1 class="editorsChoiceItemTitle">${item.name}</h1>`;
-    const logoSize = reduceImageSizes ? "?width=300" : "";
-    return `<img class="editorsChoiceItemLogo" src="../Items/${item.id}/Images/Logo/0${logoSize}" alt="${item.name}"/>`;
+    const logoUrl = buildImageUrl(item, "Logo", item.logoTag, reduceImageSizes ? "width=300&quality=90" : "");
+    return `<img class="editorsChoiceItemLogo" data-editorschoice-logo="${logoUrl}" alt="${item.name}"/>`;
+}
+
+function buildBackdropAttribute(item, reduceImageSizes) {
+    const url = buildImageUrl(item, "Backdrop", item.backdropTag, reduceImageSizes ? buildBackdropSizeParams() : "");
+    return `data-editorschoice-backdrop="${url}"`;
 }
 
 function buildOverview(item) {
@@ -338,29 +353,31 @@ function buildOverview(item) {
     return overview ? `<p class="editorsChoiceItemOverview">${overview}</p>` : "";
 }
 
-function buildBannerSizeParam(reduceImageSizes) {
-    if (!reduceImageSizes) return "";
-    const w = Math.max(window.screen.width, window.screen.height);
-    return `?width=${w}`;
+function buildBackdropSizeParams() {
+    const screenWidth = Math.max(window.screen.width, window.screen.height);
+    const width = BACKDROP_WIDTHS.find((w) => w >= screenWidth) || BACKDROP_WIDTHS[BACKDROP_WIDTHS.length - 1];
+    // Jellyfin encodes at quality 100 unless told otherwise, which is often larger than the original file.
+    return `maxWidth=${width}&quality=80`;
 }
 
+let splideLoading = null;
+
 function ensureSplideLoaded() {
-    return new Promise((resolve, reject) => {
-        if (window.Splide) return resolve();
+    if (window.Splide) return Promise.resolve();
+    if (splideLoading) return splideLoading;
 
-        const existing = document.querySelector('script[data-editorschoice-splide="1"]');
-        if (existing) {
-            existing.addEventListener("load", resolve, { once: true });
-            existing.addEventListener("error", reject, { once: true });
-            return;
-        }
-
+    splideLoading = new Promise((resolve, reject) => {
         const s = document.createElement("script");
         s.type = "text/javascript";
         s.src = "https://cdn.jsdelivr.net/npm/@splidejs/splide@4.1.4/dist/js/splide.min.js";
         s.setAttribute("data-editorschoice-splide", "1");
         s.addEventListener("load", resolve, { once: true });
-        s.addEventListener("error", reject, { once: true });
+        s.addEventListener("error", (e) => {
+            // Allow another attempt the next time the home page is shown.
+            s.remove();
+            splideLoading = null;
+            reject(e);
+        }, { once: true });
         document.head.appendChild(s);
 
         if (!document.querySelector('link[data-editorschoice-splide="1"]')) {
@@ -371,6 +388,86 @@ function ensureSplideLoaded() {
             document.head.appendChild(l);
         }
     });
+
+    return splideLoading;
+}
+
+/* ===== Image loading ===== */
+function loadImage(url, priority) {
+    return new Promise((resolve) => {
+        const image = new Image();
+        image.fetchPriority = priority;
+        image.onload = image.onerror = resolve;
+        image.src = url;
+    });
+}
+
+// Loads the slide on screen first, then the slides on either side of it, one at a time.
+function createImageLoader(splide) {
+    const loading = new Map();
+
+    function loadSlide(index, priority) {
+        if (!loading.has(index)) loading.set(index, startLoading(index, priority));
+        return loading.get(index);
+    }
+
+    function startLoading(index, priority) {
+        // In loop mode Splide clones slides, and the clones need their images too.
+        const slides = splide.Components.Slides.get()
+            .filter((slide) => (slide.isClone ? slide.slideIndex : slide.index) === index)
+            .map((slide) => slide.slide);
+
+        const show = (attribute, apply) => {
+            const elements = slides.flatMap((slide) => [slide, ...slide.querySelectorAll(`[${attribute}]`)])
+                .filter((element) => element.hasAttribute(attribute));
+            if (!elements.length) return;
+
+            const url = elements[0].getAttribute(attribute);
+            return loadImage(url, priority).then(() => elements.forEach((element) => apply(element, url)));
+        };
+
+        return Promise.all([
+            show("data-editorschoice-backdrop", (element, url) => { element.style.backgroundImage = `url('${url}')`; }),
+            show("data-editorschoice-logo", (element, url) => { element.src = url; }),
+        ]);
+    }
+
+    return async function loadAround(index) {
+        const neighbours = [index + 1, index - 1].map((i) => (i + splide.length) % splide.length);
+
+        await loadSlide(index, "high");
+        for (const neighbour of neighbours) {
+            if (splide.index !== index) return; // the user moved on, let that slide go first
+            await loadSlide(neighbour, "low");
+        }
+    };
+}
+
+// Without this, autoplay keeps running and loading images behind other pages.
+function pauseAutoplayWhileHidden(splide) {
+    const autoplay = splide.Components.Autoplay;
+    let visible = true;
+    let resume = false;
+
+    function suspend() {
+        resume = true;
+        autoplay.pause();
+    }
+
+    // Splide restarts autoplay by itself when the pointer leaves the slider.
+    splide.on("autoplay:play", () => {
+        if (!visible) suspend();
+    });
+
+    new IntersectionObserver((entries) => {
+        visible = entries[entries.length - 1].isIntersecting;
+        if (!visible && !autoplay.isPaused()) {
+            suspend();
+        } else if (visible && resume) {
+            resume = false;
+            autoplay.play();
+        }
+    }).observe(splide.root);
 }
 
 /* ===== Render ===== */
@@ -392,8 +489,6 @@ function renderHeroSlide(item, data, baseUrl) {
                   </button>`;
     }
 
-    const backdropSize = buildBannerSizeParam(data.reduceImageSizes);
-    const backdropUrl = `../Items/${item.id}/Images/Backdrop/0${backdropSize}`;
     const extraClass = data.heroBackdropPosition === "center" ? "editorsChoiceBackdropCenter" :
         data.heroBackdropPosition === "top" ? "editorsChoiceBackdropTop" :
         data.heroBackdropPosition === "bottom" ? "editorsChoiceBackdropBottom" : "";
@@ -402,7 +497,7 @@ function renderHeroSlide(item, data, baseUrl) {
   <a href="${baseUrl}#/details?id=${item.id}"
      onclick="Emby.Page.showItem('${item.id}'); return false;"
      class="editorsChoiceItemBanner splide__slide">
-    <div class="editorsChoiceBackdrop ${extraClass}" style="background-image:url('${backdropUrl}');"></div>
+    <div class="editorsChoiceBackdrop ${extraClass}" ${buildBackdropAttribute(item, data.reduceImageSizes)}></div>
     <div class="editorsChoiceContent">
       ${logoOrTitle}
       ${rating}
@@ -417,7 +512,6 @@ function renderNormalSlide(item, data, baseUrl) {
     const logoOrTitle = buildLogoOrTitle(item, data.reduceImageSizes);
     const overview = buildOverview(item);
 
-    const bannerSize = buildBannerSizeParam(data.reduceImageSizes);
     let button = "";
     if(data.showPlayButton) {
         let buttonString = getLocalizedString("watchButton");
@@ -433,7 +527,7 @@ function renderNormalSlide(item, data, baseUrl) {
     return `<a href="${baseUrl}#/details?id=${item.id}"
                  onclick="Emby.Page.showItem('${item.id}'); return false;"
                  class="editorsChoiceItemBanner splide__slide"
-                 style="background-image:url('../Items/${item.id}/Images/Backdrop/0${bannerSize}');">
+                 ${buildBackdropAttribute(item, data.reduceImageSizes)}>
                 <div>
                   ${logoOrTitle}
                   ${rating}
@@ -444,12 +538,17 @@ function renderNormalSlide(item, data, baseUrl) {
 }
 
 /* ===== Main setup ===== */
-async function setup() {
+async function fetchFavourites() {
+    const response = await ApiClient.fetch({ url: ApiClient.getUrl("/EditorsChoice/favourites"), type: "GET" });
+    return response.json();
+}
+
+function setup() {
     console.log("Attempting creation of editors choice slider.");
 
     // Claim each container synchronously. setup() can be scheduled again while
-    // Splide is loading, so waiting before setting this marker can render the
-    // same slider multiple times.
+    // Splide or the favourites are loading, so waiting before setting this
+    // marker can render the same slider multiple times.
     const containers = Array.from(document.querySelectorAll(HOME_CONTAINER_SELECTOR)).filter((element) => {
         if (element.querySelector(":scope > .editorsChoiceContainer")) {
             initializedContainers.add(element);
@@ -466,30 +565,14 @@ async function setup() {
     });
     if (!containers.length) return;
 
-    try {
-        await ensureSplideLoaded();
-    } catch (e) {
-        for (const elem of containers) {
-            initializingContainers.delete(elem);
-            elem.classList.remove(EDITORS_CHOICE_LOADING_CLASS);
-        }
-        console.warn("Editors Choice: Splide failed to load.", e);
-        return;
-    }
+    const splideReady = ensureSplideLoaded();
 
     for (const elem of containers) {
-        if (!elem.isConnected || !elem.matches(HOME_CONTAINER_SELECTOR)) {
-            initializingContainers.delete(elem);
-            elem.classList.remove(EDITORS_CHOICE_LOADING_CLASS);
-            continue;
-        }
-
         console.log("Fetching favourites data from API...");
         let containerElem;
 
-        ApiClient.fetch({ url: ApiClient.getUrl("/EditorsChoice/favourites"), type: "GET" })
-            .then((response) => response.json())
-            .then((data) => {
+        Promise.all([fetchFavourites(), splideReady])
+            .then(([data]) => {
                 if (!elem.isConnected || !elem.matches(HOME_CONTAINER_SELECTOR)) return;
 
                 const existingContainer = elem.querySelector(":scope > .editorsChoiceContainer");
@@ -552,7 +635,7 @@ async function setup() {
                     arrow.style.display = data.showNavigationArrows ? "" : "none";
                 });
 
-                new Splide(containerElem.querySelector(".splide"), {
+                const splide = new Splide(containerElem.querySelector(".splide"), {
                     type: data.transitionEffect ?? "loop",
                     autoplay: !!data.autoplay,
                     rewind: true,
@@ -561,7 +644,15 @@ async function setup() {
                     arrows: !!data.showNavigationArrows,
                     keyboard: true,
                     height: `${data.bannerHeight + (data.useHeroLayout ? 180 : 0)}px`, // Add 80px to the banner image height in hero mode to compensate for navbar overlay
-                }).mount();
+                });
+                splide.mount();
+
+                if (splide.length > 0) {
+                    const loadAround = createImageLoader(splide);
+                    splide.on("move", loadAround);
+                    loadAround(splide.index);
+                }
+                if (data.autoplay) pauseAutoplayWhileHidden(splide);
 
                 initializedContainers.add(elem);
                 elem.classList.add(EDITORS_CHOICE_ADDED_CLASS);
@@ -633,6 +724,9 @@ function initializeEditorsChoice() {
         childList: true,
         subtree: true,
     });
+
+    // Fetch Splide while Jellyfin is still building the page. setup() handles a failure.
+    ensureSplideLoaded().catch(() => {});
 
     // The script can be loaded after the home tab has already mounted.
     scheduleSetup();
