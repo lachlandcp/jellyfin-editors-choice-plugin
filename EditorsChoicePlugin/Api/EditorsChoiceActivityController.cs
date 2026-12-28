@@ -4,12 +4,15 @@ using EditorsChoicePlugin.Configuration;
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Extensions;
+using MediaBrowser.Controller.Drawing;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
+using Microsoft.Net.Http.Headers;
 
 namespace EditorsChoicePlugin.Api;
 
@@ -18,16 +21,21 @@ namespace EditorsChoicePlugin.Api;
 public class EditorsChoiceActivityController : ControllerBase
 {
 
+    // Changes with every build, so browsers only download the script again after an update.
+    private static readonly EntityTagHeaderValue _scriptETag = new($"\"{typeof(EditorsChoiceActivityController).Module.ModuleVersionId:N}\"");
+
     private readonly PluginConfiguration _config;
     private readonly IUserManager _userManager;
     private readonly ILibraryManager _libraryManager;
+    private readonly IImageProcessor _imageProcessor;
     private readonly ILogger<EditorsChoiceActivityController> _logger;
     private readonly string _scriptPath;
 
-    public EditorsChoiceActivityController(IUserManager userManager, ILibraryManager libraryManager, ILogger<EditorsChoiceActivityController> logger)
+    public EditorsChoiceActivityController(IUserManager userManager, ILibraryManager libraryManager, IImageProcessor imageProcessor, ILogger<EditorsChoiceActivityController> logger)
     {
         _userManager = userManager;
         _libraryManager = libraryManager;
+        _imageProcessor = imageProcessor;
         _logger = logger;
 
         _config = Plugin.Instance!.Configuration;
@@ -47,7 +55,7 @@ public class EditorsChoiceActivityController : ControllerBase
 
         if (scriptStream != null)
         {
-            return File(scriptStream, "application/javascript");
+            return File(scriptStream, "application/javascript", null, _scriptETag);
         }
 
         return NotFound();
@@ -370,8 +378,11 @@ public class EditorsChoiceActivityController : ControllerBase
                     { "name", item.Name },
                     { "tagline", item.Tagline },
                     { "official_rating", item.OfficialRating },
-                    { "hasLogo", item.HasImage(MediaBrowser.Model.Entities.ImageType.Logo) }
+                    { "hasLogo", item.HasImage(ImageType.Logo) }
                 };
+
+                AddImageTag(itemObject, "backdropTag", item, ImageType.Backdrop);
+                AddImageTag(itemObject, "logoTag", item, ImageType.Logo);
 
                 if (_config.ShowDescription)
                 {
@@ -419,6 +430,12 @@ public class EditorsChoiceActivityController : ControllerBase
 
     }
 
+    private void AddImageTag(Dictionary<string, object> itemObject, string key, BaseItem item, ImageType imageType)
+    {
+        ItemImageInfo? image = item.GetImageInfo(imageType, 0);
+        if (image != null) itemObject.Add(key, _imageProcessor.GetImageCacheTag(item, image));
+    }
+
     private List<BaseItem> PrepareResult(InternalItemsQuery query, Jellyfin.Database.Implementations.Entities.User? activeUser)
     {
         List<BaseItem> initialResult = _libraryManager.GetItemList(query).ToList();
@@ -463,7 +480,7 @@ public class EditorsChoiceActivityController : ControllerBase
             }
 
             // Only include if active user has parental access to this item, not already in the results, if only unplayed items should be shown & this is unplayed, and if has a backdrop image
-            if (shiftItem.IsVisible(activeUser) && !result.Contains(shiftItem) && inFilteredLibrary && !(shiftItem.IsPlayed(activeUser, null) && !_config.ShowPlayed) && shiftItem.HasImage(MediaBrowser.Model.Entities.ImageType.Backdrop))
+            if (shiftItem.IsVisible(activeUser) && !result.Contains(shiftItem) && inFilteredLibrary && (_config.ShowPlayed || !shiftItem.IsPlayed(activeUser, null)) && shiftItem.HasImage(ImageType.Backdrop))
             {
                 result.Add(shiftItem);
             }
